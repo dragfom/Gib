@@ -1482,15 +1482,12 @@ inline TopologyReport verify_topology(const Mesh& m) {
   rep.num_verts = static_cast<uint32_t>(m.verts.size());
   rep.num_tris = m.num_tris();
 
-  auto edge_key = [](uint32_t a, uint32_t b) -> uint64_t {
-    return (uint64_t(std::min(a, b)) << 32) | uint64_t(std::max(a, b));
+  struct DirEdge {
+    uint64_t key;
+    uint8_t rev;
+    bool operator<(const DirEdge& o) const { return key < o.key; }
   };
-
-  struct EdgeCount {
-    uint32_t fwd = 0;  // min -> max
-    uint32_t rev = 0;  // max -> min
-  };
-  std::unordered_map<uint64_t, EdgeCount> edges;
+  std::vector<DirEdge> edges;
   edges.reserve(m.indices.size());
 
   double vol6 = 0.0;
@@ -1512,20 +1509,25 @@ inline TopologyReport verify_topology(const Mesh& m) {
     uint32_t tri_e[3][2] = {{i0, i1}, {i1, i2}, {i2, i0}};
     for (int e = 0; e < 3; ++e) {
       uint32_t u = tri_e[e][0], v = tri_e[e][1];
-      auto& ec = edges[edge_key(u, v)];
-      if (u < v) ++ec.fwd;
-      else ++ec.rev;
+      uint64_t k = (u < v) ? ((uint64_t(u) << 32) | v) : ((uint64_t(v) << 32) | u);
+      edges.push_back({k, static_cast<uint8_t>(u > v ? 1 : 0)});
     }
   }
   rep.signed_volume = vol6 / 6.0;
 
-  for (const auto& kv : edges) {
-    uint32_t total = kv.second.fwd + kv.second.rev;
-    if (total == 1) {
-      ++rep.boundary_edges;
-    } else if (total != 2 || kv.second.fwd != 1 || kv.second.rev != 1) {
-      ++rep.non_manifold_edges;
+  std::sort(edges.begin(), edges.end());
+  size_t i = 0, nE = edges.size();
+  while (i < nE) {
+    uint64_t k = edges[i].key;
+    uint32_t fwd = 0, rev = 0;
+    while (i < nE && edges[i].key == k) {
+      if (edges[i].rev) ++rev; else ++fwd;
+      ++i;
     }
+    uint32_t total = fwd + rev;
+    if (total == 1) ++rep.boundary_edges;
+    else if (total > 2) ++rep.non_manifold_edges;
+    else if (fwd != 1 || rev != 1) ++rep.non_manifold_edges;
   }
   return rep;
 }
@@ -2753,23 +2755,55 @@ inline std::vector<TriLoc> classify_tris_by_patches(
     ClassifyFn&& fn_classify) {
   const size_t nT = tris.size();
   std::vector<TriLoc> locs(nT, TriLoc::Outside);
-  if (nT == 0) return locs;
+  if (nT == 0 || other_tris.empty()) return locs;
 
-  // 1. Collect all undirected edges of other_tris (exact intersection seams!)
-  std::unordered_set<uint64_t> seam_edges;
-  seam_edges.reserve(other_tris.size() * 3 + 16);
-  // Also hash sorted vertex triples of other_tris to isolate exact coplanar faces
+  // Compute tight AABB of other_tris (expanded by small tol)
+  double omin[3] = {1e300, 1e300, 1e300}, omax[3] = {-1e300, -1e300, -1e300};
+  for (const auto& t : other_tris) {
+    for (int k = 0; k < 3; ++k) {
+      const Vec3d& p = verts[t[k]];
+      if (p.x < omin[0]) omin[0] = p.x;
+      if (p.y < omin[1]) omin[1] = p.y;
+      if (p.z < omin[2]) omin[2] = p.z;
+      if (p.x > omax[0]) omax[0] = p.x;
+      if (p.y > omax[1]) omax[1] = p.y;
+      if (p.z > omax[2]) omax[2] = p.z;
+    }
+  }
+  constexpr double kPad = 1e-5;
+  omin[0] -= kPad; omin[1] -= kPad; omin[2] -= kPad;
+  omax[0] += kPad; omax[1] += kPad; omax[2] += kPad;
+
+  // Partition tris: only triangles whose AABB overlaps other's AABB need edge-graph & classification!
+  // Any triangle completely outside other's AABB is mathematically guaranteed TriLoc::Outside!
+  std::vector<uint32_t> active_tris;
+  active_tris.reserve(nT);
+  for (uint32_t ti = 0; ti < nT; ++ti) {
+    const auto& t = tris[ti];
+    const Vec3d& a = verts[t[0]];
+    const Vec3d& b = verts[t[1]];
+    const Vec3d& c = verts[t[2]];
+    double tx0 = std::min(a.x, std::min(b.x, c.x));
+    double tx1 = std::max(a.x, std::max(b.x, c.x));
+    if (tx1 < omin[0] || tx0 > omax[0]) continue;
+    double ty0 = std::min(a.y, std::min(b.y, c.y));
+    double ty1 = std::max(a.y, std::max(b.y, c.y));
+    if (ty1 < omin[1] || ty0 > omax[1]) continue;
+    double tz0 = std::min(a.z, std::min(b.z, c.z));
+    double tz1 = std::max(a.z, std::max(b.z, c.z));
+    if (tz1 < omin[2] || tz0 > omax[2]) continue;
+    active_tris.push_back(ti);
+  }
+  if (active_tris.empty()) return locs;
+
   struct TriKey {
     uint32_t a, b, c;
-    bool operator==(const TriKey& o) const { return a == o.a && b == o.b && c == o.c; }
-  };
-  struct TriKeyHash {
-    size_t operator()(const TriKey& k) const {
-      return static_cast<size_t>(
-          (uint64_t(k.a) * 73856093ULL) ^
-          (uint64_t(k.b) * 19349663ULL) ^
-          (uint64_t(k.c) * 83492791ULL));
+    bool operator<(const TriKey& o) const {
+      if (a != o.a) return a < o.a;
+      if (b != o.b) return b < o.b;
+      return c < o.c;
     }
+    bool operator==(const TriKey& o) const { return a == o.a && b == o.b && c == o.c; }
   };
   auto make_tkey = [](const std::array<uint32_t, 3>& t) -> TriKey {
     uint32_t a = t[0], b = t[1], c = t[2];
@@ -2779,33 +2813,79 @@ inline std::vector<TriLoc> classify_tris_by_patches(
     return {a, b, c};
   };
 
-  std::unordered_set<TriKey, TriKeyHash> other_tri_set;
-  other_tri_set.reserve(other_tris.size() + 16);
+  std::vector<uint64_t> seam_edges;
+  seam_edges.reserve(other_tris.size() * 3);
+  std::vector<TriKey> other_tri_keys;
+  other_tri_keys.reserve(other_tris.size());
   for (const auto& t : other_tris) {
-    seam_edges.insert(undir_edge(t[0], t[1]));
-    seam_edges.insert(undir_edge(t[1], t[2]));
-    seam_edges.insert(undir_edge(t[2], t[0]));
-    other_tri_set.insert(make_tkey(t));
+    seam_edges.push_back(undir_edge(t[0], t[1]));
+    seam_edges.push_back(undir_edge(t[1], t[2]));
+    seam_edges.push_back(undir_edge(t[2], t[0]));
+    other_tri_keys.push_back(make_tkey(t));
   }
+  std::sort(seam_edges.begin(), seam_edges.end());
+  seam_edges.erase(std::unique(seam_edges.begin(), seam_edges.end()), seam_edges.end());
+  std::sort(other_tri_keys.begin(), other_tri_keys.end());
 
-  // 2. Build edge adjacency across NON-seam edges for non-coplanar triangles
-  std::vector<uint8_t> is_copl(nT, 0);
-  std::unordered_map<uint64_t, std::vector<uint32_t>> edge_to_tris;
-  edge_to_tris.reserve(nT * 2 + 16);
-  for (uint32_t ti = 0; ti < nT; ++ti) {
+  struct EdgeTri {
+    uint64_t key;
+    uint32_t tri;
+    bool operator<(const EdgeTri& o) const { return key < o.key; }
+  };
+  const size_t nAct = active_tris.size();
+  std::vector<uint8_t> is_copl(nAct, 0);
+  std::vector<EdgeTri> et;
+  et.reserve(nAct * 3);
+  for (uint32_t ai = 0; ai < nAct; ++ai) {
+    uint32_t ti = active_tris[ai];
     const auto& t = tris[ti];
-    if (other_tri_set.count(make_tkey(t))) {
-      is_copl[ti] = 1;
+    if (std::binary_search(other_tri_keys.begin(), other_tri_keys.end(), make_tkey(t))) {
+      is_copl[ai] = 1;
       continue;
     }
     for (int e = 0; e < 3; ++e) {
       uint64_t ek = undir_edge(t[e], t[(e + 1) % 3]);
-      if (seam_edges.count(ek)) continue;  // Never cross an intersection seam!
-      edge_to_tris[ek].push_back(ti);
+      if (std::binary_search(seam_edges.begin(), seam_edges.end(), ek)) continue;
+      et.push_back({ek, ai});
     }
   }
+  std::sort(et.begin(), et.end());
 
-  // 3. Flood-fill patches and classify each patch ONCE via its fattest triangle (max inradius)!
+  std::vector<uint32_t> deg(nAct + 1, 0);
+  for (size_t i = 0, nE = et.size(); i < nE; ) {
+    size_t j = i + 1;
+    while (j < nE && et[j].key == et[i].key) ++j;
+    uint32_t cnt = static_cast<uint32_t>(j - i);
+    if (cnt == 2) {
+      deg[et[i].tri]++;
+      deg[et[i + 1].tri]++;
+    } else if (cnt > 2) {
+      for (size_t a = i; a < j; ++a) deg[et[a].tri] += (cnt - 1);
+    }
+    i = j;
+  }
+  std::vector<uint32_t> adj_off(nAct + 1, 0);
+  for (size_t t = 0; t < nAct; ++t) adj_off[t + 1] = adj_off[t] + deg[t];
+  std::vector<uint32_t> adj_nbr(adj_off[nAct]);
+  std::vector<uint32_t> cur_off = adj_off;
+  for (size_t i = 0, nE = et.size(); i < nE; ) {
+    size_t j = i + 1;
+    while (j < nE && et[j].key == et[i].key) ++j;
+    size_t cnt = j - i;
+    if (cnt == 2) {
+      uint32_t t0 = et[i].tri, t1 = et[i + 1].tri;
+      adj_nbr[cur_off[t0]++] = t1;
+      adj_nbr[cur_off[t1]++] = t0;
+    } else if (cnt > 2) {
+      for (size_t a = i; a < j; ++a) {
+        for (size_t b = i; b < j; ++b) {
+          if (a != b) adj_nbr[cur_off[et[a].tri]++] = et[b].tri;
+        }
+      }
+    }
+    i = j;
+  }
+
   auto tri_inradius = [&](uint32_t ti) -> double {
     const auto& t = tris[ti];
     const Vec3d& p0 = verts[t[0]];
@@ -2814,59 +2894,51 @@ inline std::vector<TriLoc> classify_tris_by_patches(
     double e0x = p1.x - p0.x, e0y = p1.y - p0.y, e0z = p1.z - p0.z;
     double e1x = p2.x - p1.x, e1y = p2.y - p1.y, e1z = p2.z - p1.z;
     double e2x = p0.x - p2.x, e2y = p0.y - p2.y, e2z = p0.z - p2.z;
-    double l0 = std::sqrt(e0x * e0x + e0y * e0y + e0z * e0z);
-    double l1 = std::sqrt(e1x * e1x + e1y * e1y + e1z * e1z);
-    double l2 = std::sqrt(e2x * e2x + e2y * e2y + e2z * e2z);
-    double perim = l0 + l1 + l2;
+    double perim = std::sqrt(e0x * e0x + e0y * e0y + e0z * e0z) +
+                   std::sqrt(e1x * e1x + e1y * e1y + e1z * e1z) +
+                   std::sqrt(e2x * e2x + e2y * e2y + e2z * e2z);
     if (perim <= 1e-18) return 0.0;
     double cx = e0y * (-e2z) - e0z * (-e2y);
     double cy = e0z * (-e2x) - e0x * (-e2z);
     double cz = e0x * (-e2y) - e0y * (-e2x);
-    double area2 = std::sqrt(cx * cx + cy * cy + cz * cz);
-    return area2 / perim;
+    return std::sqrt(cx * cx + cy * cy + cz * cz) / perim;
   };
 
-  std::vector<uint8_t> visited(nT, 0);
-  std::vector<uint32_t> patch;
+  std::vector<uint8_t> visited(nAct, 0);
   std::vector<uint32_t> q;
-  patch.reserve(256);
   q.reserve(256);
 
-  for (uint32_t ti = 0; ti < nT; ++ti) {
-    if (is_copl[ti]) {
+  for (uint32_t ai = 0; ai < nAct; ++ai) {
+    uint32_t ti = active_tris[ai];
+    if (is_copl[ai]) {
       const auto& t = tris[ti];
       locs[ti] = fn_classify(verts[t[0]], verts[t[1]], verts[t[2]]);
       continue;
     }
-    if (visited[ti]) continue;
-    patch.clear();
+    if (visited[ai]) continue;
     q.clear();
-    visited[ti] = 1;
-    q.push_back(ti);
+    visited[ai] = 1;
+    q.push_back(ai);
     size_t qh = 0;
     uint32_t best_ti = ti;
     double best_r = tri_inradius(ti);
     while (qh < q.size()) {
       uint32_t cur = q[qh++];
-      patch.push_back(cur);
-      double r = tri_inradius(cur);
-      if (r > best_r) { best_r = r; best_ti = cur; }
-      const auto& t = tris[cur];
-      for (int e = 0; e < 3; ++e) {
-        uint64_t ek = undir_edge(t[e], t[(e + 1) % 3]);
-        auto it = edge_to_tris.find(ek);
-        if (it == edge_to_tris.end()) continue;
-        for (uint32_t nb : it->second) {
-          if (!visited[nb]) {
-            visited[nb] = 1;
-            q.push_back(nb);
-          }
+      uint32_t cur_ti = active_tris[cur];
+      double r = tri_inradius(cur_ti);
+      if (r > best_r) { best_r = r; best_ti = cur_ti; }
+      uint32_t beg = adj_off[cur], end = adj_off[cur + 1];
+      for (uint32_t k = beg; k < end; ++k) {
+        uint32_t nb = adj_nbr[k];
+        if (!visited[nb]) {
+          visited[nb] = 1;
+          q.push_back(nb);
         }
       }
     }
     const auto& bt = tris[best_ti];
     TriLoc ploc = fn_classify(verts[bt[0]], verts[bt[1]], verts[bt[2]]);
-    for (uint32_t idx : patch) locs[idx] = ploc;
+    for (uint32_t idx : q) locs[active_tris[idx]] = ploc;
   }
   return locs;
 }
@@ -3620,19 +3692,26 @@ using exact::Vec3d;
 inline bool is_watertight_mesh(const Mesh& m) {
   const uint32_t nT = m.num_tris();
   if (nT < 4) return false;
-  std::unordered_map<uint64_t, uint32_t> ec;
-  ec.reserve(nT * 3);
+  std::vector<uint64_t> edges;
+  edges.reserve(static_cast<size_t>(nT) * 3);
   for (uint32_t t = 0; t < nT; ++t) {
     uint32_t i0 = m.indices[t * 3];
     uint32_t i1 = m.indices[t * 3 + 1];
     uint32_t i2 = m.indices[t * 3 + 2];
     if (i0 == i1 || i1 == i2 || i2 == i0) continue;
-    ec[arrange::detail::undir_edge(i0, i1)]++;
-    ec[arrange::detail::undir_edge(i1, i2)]++;
-    ec[arrange::detail::undir_edge(i2, i0)]++;
+    edges.push_back(arrange::detail::undir_edge(i0, i1));
+    edges.push_back(arrange::detail::undir_edge(i1, i2));
+    edges.push_back(arrange::detail::undir_edge(i2, i0));
   }
-  for (const auto& kv : ec) {
-    if (kv.second != 2) return false;
+  if (edges.empty()) return false;
+  std::sort(edges.begin(), edges.end());
+  size_t i = 0, nE = edges.size();
+  while (i < nE) {
+    uint64_t k = edges[i];
+    size_t j = i + 1;
+    while (j < nE && edges[j] == k) ++j;
+    if (j - i != 2) return false;
+    i = j;
   }
   return true;
 }
@@ -4261,26 +4340,13 @@ inline Mesh mesh_from_f32(const float* pos, uint32_t num_verts,
 
   constexpr double kF32WeldTol = 1e-6;
   constexpr double kF32WeldTol2 = kF32WeldTol * kF32WeldTol;
-  constexpr double kInvCell = 1.0 / (kF32WeldTol * 2.0);
 
-  struct CellKey {
-    int64_t x, y, z;
-    bool operator==(const CellKey& o) const { return x == o.x && y == o.y && z == o.z; }
+  struct SortVert {
+    double x, y, z;
+    uint32_t orig;
+    bool operator<(const SortVert& o) const { return x < o.x; }
   };
-  struct CellHash {
-    size_t operator()(const CellKey& k) const {
-      return static_cast<size_t>(
-          static_cast<uint64_t>(k.x) * 73856093ULL ^
-          static_cast<uint64_t>(k.y) * 19349663ULL ^
-          static_cast<uint64_t>(k.z) * 83492791ULL);
-    }
-  };
-
-  std::unordered_map<CellKey, std::vector<uint32_t>, CellHash> grid;
-  grid.reserve(num_verts);
-  m.verts.reserve(num_verts);
-  std::vector<uint32_t> remap(num_verts);
-
+  std::vector<SortVert> sv(num_verts);
   for (uint32_t i = 0; i < num_verts; ++i) {
     double px = static_cast<double>(pos[i * 3]);
     double py = static_cast<double>(pos[i * 3 + 1]);
@@ -4288,34 +4354,35 @@ inline Mesh mesh_from_f32(const float* pos, uint32_t num_verts,
     if (!std::isfinite(px)) px = 0.0;
     if (!std::isfinite(py)) py = 0.0;
     if (!std::isfinite(pz)) pz = 0.0;
-    Vec3d p = {px, py, pz};
-    int64_t cx = static_cast<int64_t>(std::floor(p.x * kInvCell));
-    int64_t cy = static_cast<int64_t>(std::floor(p.y * kInvCell));
-    int64_t cz = static_cast<int64_t>(std::floor(p.z * kInvCell));
+    sv[i] = {px, py, pz, i};
+  }
+  std::sort(sv.begin(), sv.end());
+
+  m.verts.reserve(num_verts);
+  std::vector<uint32_t> remap(num_verts);
+  std::vector<uint32_t> sorted_wid(num_verts);
+
+  for (uint32_t i = 0; i < num_verts; ++i) {
+    const SortVert& cur = sv[i];
     int32_t found = -1;
-    for (int64_t dx = -1; dx <= 1 && found < 0; ++dx) {
-      for (int64_t dy = -1; dy <= 1 && found < 0; ++dy) {
-        for (int64_t dz = -1; dz <= 1 && found < 0; ++dz) {
-          auto it = grid.find({cx + dx, cy + dy, cz + dz});
-          if (it == grid.end()) continue;
-          for (uint32_t id : it->second) {
-            const Vec3d& q = m.verts[id];
-            double ex = p.x - q.x, ey = p.y - q.y, ez = p.z - q.z;
-            if (ex * ex + ey * ey + ez * ez <= kF32WeldTol2) {
-              found = static_cast<int32_t>(id);
-              break;
-            }
-          }
-        }
+    for (int32_t j = static_cast<int32_t>(i) - 1; j >= 0; --j) {
+      double dx = cur.x - sv[j].x;
+      if (dx > kF32WeldTol) break;
+      double dy = cur.y - sv[j].y;
+      double dz = cur.z - sv[j].z;
+      if (dx * dx + dy * dy + dz * dz <= kF32WeldTol2) {
+        found = static_cast<int32_t>(sorted_wid[j]);
+        break;
       }
     }
     if (found >= 0) {
-      remap[i] = static_cast<uint32_t>(found);
+      sorted_wid[i] = static_cast<uint32_t>(found);
+      remap[cur.orig] = static_cast<uint32_t>(found);
     } else {
       uint32_t id = static_cast<uint32_t>(m.verts.size());
-      m.verts.push_back(p);
-      grid[{cx, cy, cz}].push_back(id);
-      remap[i] = id;
+      m.verts.push_back({cur.x, cur.y, cur.z});
+      sorted_wid[i] = id;
+      remap[cur.orig] = id;
     }
   }
 
