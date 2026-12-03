@@ -322,12 +322,9 @@ constexpr double kSplitter = 134217729.0;             // 2^27 + 1
 constexpr double kOrient2dBoundA = (3.0 + 16.0 * kEps) * kEps;
 constexpr double kOrient3dBoundA = (7.0 + 56.0 * kEps) * kEps;
 constexpr double kIncircleBoundA = (10.0 + 96.0 * kEps) * kEps;
-constexpr double kInsphereBoundA = (16.0 + 224.0 * kEps) * kEps;
 
 // Safe exponent window for overflow/underflow-free Shewchuk expansions
 // in degree-3 / degree-4 determinants (strictly tighter than [-142, +201]).
-constexpr int kSafeExpMin = -80;
-constexpr int kSafeExpMax = 80;
 
 inline void two_sum(double a, double b, double& x, double& y) {
   x = a + b;
