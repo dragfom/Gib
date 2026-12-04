@@ -1,0 +1,65 @@
+name: Build Dravcut v2 WASM
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'dravcut_v2_wasm.cpp'
+      - 'embed_dravcut_v2.py'
+      - '9.html'
+      - '.github/workflows/build-dravcut-v2-wasm.yml'
+
+jobs:
+  build-wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Emscripten SDK
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: latest
+
+      - name: Verify Emscripten toolchain
+        run: emcc --version
+
+      - name: Compile Dravcut v2 C++17 to WebAssembly (3 GB RAM Android tuned)
+        run: |
+          emcc dravcut_v2_wasm.cpp \
+            -std=c++17 \
+            -O3 \
+            -ffp-contract=off \
+            -DNDEBUG \
+            -sWASM=1 \
+            -sMODULARIZE=1 \
+            -sEXPORT_NAME=createDravcutWasm \
+            -sENVIRONMENT=web \
+            -sALLOW_MEMORY_GROWTH=1 \
+            -sINITIAL_MEMORY=16777216 \
+            -sMAXIMUM_MEMORY=201326592 \
+            -sSTACK_SIZE=2097152 \
+            -sNO_EXIT_RUNTIME=1 \
+            -sEXPORTED_FUNCTIONS='["_malloc","_free","_dravcut_init","_dravcut_get_version","_dravcut_create_solid","_dravcut_update_transform","_dravcut_destroy_solid","_dravcut_clear_solids","_dravcut_live_solid_count","_dravcut_apply_boolean_solid","_dravcut_apply_boolean","_dravcut_export_solid","_dravcut_run_boolean","_dravcut_get_positions","_dravcut_get_normals","_dravcut_get_indices","_dravcut_get_vertex_count","_dravcut_get_index_count","_dravcut_get_audit_open","_dravcut_get_audit_nm","_dravcut_get_audit_orient","_dravcut_get_audit_baffles","_dravcut_get_last_ms"]' \
+            -sEXPORTED_RUNTIME_METHODS='["HEAPF32","HEAPF64","HEAPU32"]' \
+            -o dravcut_v2.js
+          ls -lh dravcut_v2.js dravcut_v2.wasm
+
+      - name: Auto-embed Dravcut v2 WASM into 9.html (if present)
+        run: |
+          if [ -f "9.html" ] && [ -f "embed_dravcut_v2.py" ]; then
+            python3 embed_dravcut_v2.py --js dravcut_v2.js --wasm dravcut_v2.wasm --html 9.html --out 9.html
+          else
+            echo "9.html or embed_dravcut_v2.py not in repo root; skipping auto-embed."
+          fi
+
+      - name: Upload Dravcut v2 WASM Bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: dravcut-v2-wasm-bundle
+          path: |
+            dravcut_v2.js
+            dravcut_v2.wasm
+            9.html
+          if-no-files-found: warn
+          
