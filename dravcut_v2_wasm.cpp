@@ -1771,7 +1771,240 @@ inline bool clip_coplanar_edge_to_tri(
 }
 
 // ============================================================================
-// 2D. MAIN BOOLEAN ENGINE (SOLID-SOLID + 0-THICKNESS PLANE SLICER)
+// 2C-bis. DRAVCUT v2.1.0 ADAPTIVE FINITE SHEET-BLADE SOLIDIFICATION
+// Converts any finite 2D open sheet (Plane, Circle, open shell) into a
+// watertight B:0 NM:0 d2:0 razor-blade solid of exact contact footprint!
+// ============================================================================
+inline CleanMesh solidify_open_sheet(const CleanMesh& sheet, double diagA) {
+    CleanMesh out;
+    if (sheet.verts.empty() || sheet.tris.empty()) return out;
+
+    AABB boxS = AABB::empty();
+    for (const auto& v : sheet.verts) boxS.expand(v);
+    double diagS = std::sqrt((boxS.maxx - boxS.minx) * (boxS.maxx - boxS.minx) +
+                             (boxS.maxy - boxS.miny) * (boxS.maxy - boxS.miny) +
+                             (boxS.maxz - boxS.minz) * (boxS.maxz - boxS.minz));
+    double ref_diag = (diagA > 1e-6 && diagS > 1e-6) ? std::min(diagA, diagS) : std::max(diagA, diagS);
+    if (ref_diag < 1e-6) ref_diag = 1.0;
+
+    // Adaptive razor-thin half-thickness (visible crisp kerf, zero float32 Z-fighting)
+    double half_t = std::max(5e-4, std::min(6e-3, ref_diag * 1.5e-3));
+
+    const size_t N = sheet.verts.size();
+    std::vector<Vec3> vnorm(N, { 0.0, 0.0, 0.0 });
+    Vec3 fallback_n = { 0.0, 0.0, 1.0 };
+    double max_area2 = 0.0;
+
+    for (const auto& t : sheet.tris) {
+        const Vec3& a = sheet.verts[t.v[0]];
+        const Vec3& b = sheet.verts[t.v[1]];
+        const Vec3& c = sheet.verts[t.v[2]];
+        double ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z;
+        double vx = c.x - a.x, vy = c.y - a.y, vz = c.z - a.z;
+        double nx = uy * vz - uz * vy;
+        double ny = uz * vx - ux * vz;
+        double nz = ux * vy - uy * vx;
+        double a2 = nx * nx + ny * ny + nz * nz;
+        if (a2 > max_area2) {
+            max_area2 = a2;
+            double inv = 1.0 / std::sqrt(a2);
+            fallback_n = { nx * inv, ny * inv, nz * inv };
+        }
+        for (int k = 0; k < 3; ++k) {
+            vnorm[t.v[k]].x += nx;
+            vnorm[t.v[k]].y += ny;
+            vnorm[t.v[k]].z += nz;
+        }
+    }
+
+    out.verts.resize(2 * N);
+    for (size_t i = 0; i < N; ++i) {
+        double len = std::sqrt(vnorm[i].x * vnorm[i].x + vnorm[i].y * vnorm[i].y + vnorm[i].z * vnorm[i].z);
+        Vec3 n = (len > 1e-18) ? Vec3{ vnorm[i].x / len, vnorm[i].y / len, vnorm[i].z / len } : fallback_n;
+        out.verts[i]     = { sheet.verts[i].x + n.x * half_t, sheet.verts[i].y + n.y * half_t, sheet.verts[i].z + n.z * half_t };
+        out.verts[i + N] = { sheet.verts[i].x - n.x * half_t, sheet.verts[i].y - n.y * half_t, sheet.verts[i].z - n.z * half_t };
+    }
+
+    // Collect directed half-edges to identify exact boundary loops
+    std::unordered_set<uint64_t> dir_edges;
+    dir_edges.reserve(sheet.tris.size() * 3);
+    for (const auto& t : sheet.tris) {
+        for (int e = 0; e < 3; ++e) {
+            uint64_t k = (static_cast<uint64_t>(t.v[e]) << 32u) | t.v[(e + 1) % 3];
+            dir_edges.insert(k);
+        }
+    }
+
+    out.tris.reserve(sheet.tris.size() * 2 + sheet.audit.open_boundary * 2 + 16);
+    // Top shell (+n) and Bottom shell (-n, flipped winding)
+    for (const auto& t : sheet.tris) {
+        out.tris.push_back({ { t.v[0], t.v[1], t.v[2] }, t.mesh_id });
+        out.tris.push_back({ { static_cast<uint32_t>(t.v[0] + N), static_cast<uint32_t>(t.v[2] + N), static_cast<uint32_t>(t.v[1] + N) }, t.mesh_id });
+    }
+    // Stitch exact outward-facing rim quads along every boundary half-edge u -> v
+    for (const auto& t : sheet.tris) {
+        for (int e = 0; e < 3; ++e) {
+            uint32_t u = t.v[e];
+            uint32_t v = t.v[(e + 1) % 3];
+            uint64_t rev = (static_cast<uint64_t>(v) << 32u) | u;
+            if (dir_edges.find(rev) == dir_edges.end()) {
+                uint32_t uB = static_cast<uint32_t>(u + N);
+                uint32_t vB = static_cast<uint32_t>(v + N);
+                out.tris.push_back({ { u, uB, vB }, t.mesh_id });
+                out.tris.push_back({ { u, vB, v }, t.mesh_id });
+            }
+        }
+    }
+    out.audit = audit_homology(out.tris);
+    return out;
+}
+
+// ============================================================================
+// 2C-ter. DRAVCUT v2.1.0 HOMOLOGY-GUIDED SUB-ULP MICRO-TOPOLOGY HEALER
+// Eliminates sub-ULP cascade duplicate vertices & opposing zero-volume baffles
+// with strict atomic homology monotonicity (never degrades a clean mesh!)
+// ============================================================================
+inline void heal_micro_topology(CleanMesh& mesh, double diag) {
+    auto defect_score = [](const HomologyAudit& a) -> uint64_t {
+        return static_cast<uint64_t>(a.open_boundary) +
+               static_cast<uint64_t>(a.non_manifold) * 2ull +
+               static_cast<uint64_t>(a.orient_errors);
+    };
+    if (defect_score(mesh.audit) == 0 || mesh.tris.empty()) return;
+
+    auto cancel_baffles_and_compact = [](const std::vector<Tri>& in_tris, const std::vector<uint32_t>& remap) -> std::vector<Tri> {
+        struct TriKey {
+            uint32_t a, b, c;
+            bool operator==(const TriKey& o) const { return a == o.a && b == o.b && c == o.c; }
+        };
+        struct TriKeyHash {
+            size_t operator()(const TriKey& k) const {
+                uint64_t h = (static_cast<uint64_t>(k.a) * 73856093ull) ^
+                             (static_cast<uint64_t>(k.b) * 19349663ull) ^
+                             (static_cast<uint64_t>(k.c) * 83492791ull);
+                return static_cast<size_t>(h);
+            }
+        };
+        std::unordered_map<TriKey, int, TriKeyHash> net;
+        std::unordered_map<TriKey, Tri, TriKeyHash> rep_pos, rep_neg;
+        net.reserve(in_tris.size());
+        for (const auto& t : in_tris) {
+            uint32_t v0 = remap[t.v[0]], v1 = remap[t.v[1]], v2 = remap[t.v[2]];
+            if (v0 == v1 || v1 == v2 || v2 == v0) continue;
+            // Canonical cyclic rotation with orientation sign
+            uint32_t s[3] = { v0, v1, v2 };
+            int sign = 1;
+            if (s[0] > s[1]) { std::swap(s[0], s[1]); sign = -sign; }
+            if (s[1] > s[2]) { std::swap(s[1], s[2]); sign = -sign; }
+            if (s[0] > s[1]) { std::swap(s[0], s[1]); sign = -sign; }
+            TriKey key{ s[0], s[1], s[2] };
+            net[key] += sign;
+            if (sign > 0) rep_pos[key] = { { v0, v1, v2 }, t.mesh_id };
+            else rep_neg[key] = { { v0, v1, v2 }, t.mesh_id };
+        }
+        std::vector<Tri> out;
+        out.reserve(net.size());
+        for (const auto& kv : net) {
+            if (kv.second > 0) {
+                const Tri& t = rep_pos[kv.first];
+                for (int c = 0; c < kv.second; ++c) out.push_back(t);
+            } else if (kv.second < 0) {
+                const Tri& t = rep_neg[kv.first];
+                for (int c = 0; c < -kv.second; ++c) out.push_back(t);
+            }
+        }
+        return out;
+    };
+
+    const double eps_levels[] = {
+        std::max(1e-15, diag * 1e-13),
+        std::max(1e-13, diag * 1e-11),
+        std::max(1e-11, diag * 1e-9),
+        std::max(1e-9,  diag * 1e-7),
+        std::max(1e-7,  diag * 1e-5)
+    };
+
+    for (double eps : eps_levels) {
+        uint64_t cur_score = defect_score(mesh.audit);
+        if (cur_score == 0) break;
+
+        // Collect vertices incident to any bad edge
+        struct EdgeRec { uint64_t k; int8_t dir; };
+        std::vector<EdgeRec> erecs;
+        erecs.reserve(mesh.tris.size() * 3);
+        for (const auto& t : mesh.tris) {
+            for (int e = 0; e < 3; ++e) {
+                uint32_t u = t.v[e], v = t.v[(e + 1) % 3];
+                uint32_t lo = std::min(u, v), hi = std::max(u, v);
+                erecs.push_back({ (static_cast<uint64_t>(lo) << 32u) | hi, (u < v) ? int8_t(1) : int8_t(-1) });
+            }
+        }
+        std::sort(erecs.begin(), erecs.end(), [](const EdgeRec& a, const EdgeRec& b) { return a.k < b.k; });
+        std::vector<uint32_t> bad_verts;
+        std::vector<uint8_t> is_bad(mesh.verts.size(), 0);
+        size_t i = 0;
+        while (i < erecs.size()) {
+            size_t j = i + 1;
+            int sum = erecs[i].dir;
+            while (j < erecs.size() && erecs[j].k == erecs[i].k) { sum += erecs[j].dir; ++j; }
+            size_t cnt = j - i;
+            if (cnt != 2 || sum != 0) {
+                uint32_t lo = static_cast<uint32_t>(erecs[i].k >> 32u);
+                uint32_t hi = static_cast<uint32_t>(erecs[i].k & 0xffffffffu);
+                if (!is_bad[lo]) { is_bad[lo] = 1; bad_verts.push_back(lo); }
+                if (!is_bad[hi]) { is_bad[hi] = 1; bad_verts.push_back(hi); }
+            }
+            i = j;
+        }
+        if (bad_verts.size() < 2) break;
+
+        // Union-Find over bad vertices within eps
+        std::vector<uint32_t> parent(mesh.verts.size());
+        for (size_t v = 0; v < parent.size(); ++v) parent[v] = static_cast<uint32_t>(v);
+        auto find_p = [&](uint32_t x) {
+            while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
+            return x;
+        };
+
+        double eps2 = eps * eps;
+        bool any_merged = false;
+        // Sort bad_verts by x for fast sweep
+        std::sort(bad_verts.begin(), bad_verts.end(), [&](uint32_t a, uint32_t b) {
+            return mesh.verts[a].x < mesh.verts[b].x;
+        });
+        for (size_t a = 0; a < bad_verts.size(); ++a) {
+            uint32_t va = bad_verts[a];
+            const Vec3& pa = mesh.verts[va];
+            for (size_t b = a + 1; b < bad_verts.size(); ++b) {
+                uint32_t vb = bad_verts[b];
+                const Vec3& pb = mesh.verts[vb];
+                double dx = pb.x - pa.x;
+                if (dx > eps) break;
+                double dy = pb.y - pa.y;
+                double dz = pb.z - pa.z;
+                if (dx * dx + dy * dy + dz * dz <= eps2) {
+                    uint32_t ra = find_p(va), rb = find_p(vb);
+                    if (ra != rb) {
+                        if (ra < rb) parent[rb] = ra; else parent[ra] = rb;
+                        any_merged = true;
+                    }
+                }
+            }
+        }
+        if (!any_merged) continue;
+
+        for (size_t v = 0; v < parent.size(); ++v) parent[v] = find_p(static_cast<uint32_t>(v));
+        std::vector<Tri> cand_tris = cancel_baffles_and_compact(mesh.tris, parent);
+        HomologyAudit cand_audit = audit_homology(cand_tris);
+        if (defect_score(cand_audit) < cur_score && cand_audit.non_manifold <= mesh.audit.non_manifold) {
+            mesh.tris.swap(cand_tris);
+            mesh.audit = cand_audit;
+        }
+    }
+}
+
+// ============================================================================
+// 2D. MAIN BOOLEAN ENGINE (SOLID-SOLID + FINITE SHEET-BLADE SLICER)
 // ============================================================================
 struct BoolResult {
     CleanMesh mesh;
@@ -1781,16 +2014,33 @@ struct BoolResult {
     uint32_t sub_tris_b = 0;
 };
 
-inline BoolResult boolean_op(const CleanMesh& meshA, const CleanMesh& meshB, BoolOp op) {
+inline BoolResult boolean_op(const CleanMesh& meshA, const CleanMesh& meshB_in, BoolOp op) {
     BoolResult res;
     if (meshA.tris.empty()) {
-        if (op == BoolOp::UNION) res.mesh = meshB;
+        if (op == BoolOp::UNION) res.mesh = meshB_in;
         return res;
     }
-    if (meshB.tris.empty()) {
+    if (meshB_in.tris.empty()) {
         if (op != BoolOp::INTERSECT) res.mesh = meshA;
         return res;
     }
+
+    // Dravcut v2.1.0: Automatically solidify any finite open 2D sheet cutter (Plane, Circle, etc.)
+    // into a watertight razor-blade solid matching its exact finite footprint!
+    CleanMesh solidifiedB;
+    const CleanMesh* pMeshB = &meshB_in;
+    if (meshB_in.audit.open_boundary > 0) {
+        AABB boxA_tmp = AABB::empty();
+        for (const auto& v : meshA.verts) boxA_tmp.expand(v);
+        double diagA = std::sqrt((boxA_tmp.maxx - boxA_tmp.minx) * (boxA_tmp.maxx - boxA_tmp.minx) +
+                                 (boxA_tmp.maxy - boxA_tmp.miny) * (boxA_tmp.maxy - boxA_tmp.miny) +
+                                 (boxA_tmp.maxz - boxA_tmp.minz) * (boxA_tmp.maxz - boxA_tmp.minz));
+        solidifiedB = solidify_open_sheet(meshB_in, diagA);
+        if (!solidifiedB.tris.empty() && solidifiedB.audit.open_boundary == 0) {
+            pMeshB = &solidifiedB;
+        }
+    }
+    const CleanMesh& meshB = *pMeshB;
 
     // 1. Compute per-mesh AABBs & initialize ExactPointPool (memory-lean on 1M tris)
     AABB boxA = AABB::empty(), boxB = AABB::empty();
@@ -1829,22 +2079,8 @@ inline BoolResult boolean_op(const CleanMesh& meshA, const CleanMesh& meshB, Boo
     mapA.clear(); mapA.shrink_to_fit();
     mapB.clear(); mapB.shrink_to_fit();
 
-    // Detect if B is a 0-thickness flat open Plane cutter (open_boundary > 0 & all tris coplanar)
+    // Dravcut v2.1.0: Finite-bounded sheets are solidified before boolean_op (never infinite half-space chop!)
     bool b_is_open_plane = false;
-    if (meshB.audit.open_boundary > 0 && !trisB.empty()) {
-        b_is_open_plane = true;
-        const Vec3& p0 = pool.pts[trisB[0].v[0]].approx;
-        const Vec3& p1 = pool.pts[trisB[0].v[1]].approx;
-        const Vec3& p2 = pool.pts[trisB[0].v[2]].approx;
-        for (size_t i = 1; i < trisB.size(); ++i) {
-            if (orient3d_exact(p0, p1, p2, pool.pts[trisB[i].v[0]].approx) != 0 ||
-                orient3d_exact(p0, p1, p2, pool.pts[trisB[i].v[1]].approx) != 0 ||
-                orient3d_exact(p0, p1, p2, pool.pts[trisB[i].v[2]].approx) != 0) {
-                b_is_open_plane = false;
-                break;
-            }
-        }
-    }
 
     // 2. Build Filtered FlatBVHs (only triangles in the other mesh's +X ray / AABB shadow!)
     std::vector<Vec3> explicit_verts(pool.pts.size());
@@ -2347,6 +2583,9 @@ inline BoolResult boolean_op(const CleanMesh& meshA, const CleanMesh& meshB, Boo
     out_remap.clear(); out_remap.shrink_to_fit();
     pool.pts.clear(); pool.pts.shrink_to_fit();
     res.mesh.audit = audit_homology(res.mesh.tris);
+
+    // Dravcut v2.1.0: Heal sub-ULP cascade duplicate vertices & opposing baffles atomically
+    heal_micro_topology(res.mesh, diag);
 
     // Close microscopic 3-edge boundary loops (single dropped <1e-10 sliver triangle)
     if (res.mesh.audit.open_boundary > 0 && res.mesh.audit.non_manifold == 0 && res.mesh.audit.open_boundary <= 12) {
@@ -3102,7 +3341,7 @@ void dravcut_init() {
 
 EMSCRIPTEN_KEEPALIVE
 int dravcut_get_version() {
-    return 201;
+    return 210;
 }
 
 EMSCRIPTEN_KEEPALIVE
