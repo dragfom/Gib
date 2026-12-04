@@ -22,11 +22,11 @@ jobs:
           version: latest
 
       - name: Verify Emscripten toolchain
-        run: emcc --version
+        run: em++ --version
 
       - name: Compile Dravcut v2 C++17 to WebAssembly (3 GB RAM Android tuned)
         run: |
-          emcc dravcut_v2_wasm.cpp \
+          em++ dravcut_v2_wasm.cpp \
             -std=c++17 \
             -O3 \
             -ffp-contract=off \
