@@ -1,8 +1,9 @@
 // ============================================================================
-// Dravcut v3.1.0 — Standalone 1-Core C++17 WebAssembly 3D Boolean Engine
+// Dravcut v3.1.1 — Standalone 1-Core C++17 WebAssembly 3D Boolean Engine
 // Zero external dependencies. 1-Core wasm32 + -msimd128 + -ffp-contract=off.
-// Includes: Self-Intersection Auto-Repair, >50k OpenSheet Parity Check,
-// Pinch-Edge Manifoldizer, and ProvenanceID Barycentric UV Preservation.
+// Includes: Atomic Collinear-Safe LocalCDT, Exact BVH Coplanar Classifier,
+// Quantized Collinear-Cap Eliminator, Self-Intersection Auto-Repair,
+// >50k OpenSheet Parity Check, Pinch-Edge Manifoldizer, and UV Preservation.
 // ============================================================================
 
 // >>>>>>>>>>>>>>>>>>>> PART 1: Core Exact Math & OBB Pre-Cull <<<<<<<<<<<<<<<<<<<<
@@ -735,7 +736,7 @@ static inline std::vector<uint32_t> precull_2stage(const TriMesh& target, const 
 
 } // namespace dc3
 
-// >>>>>>>>>>>>>>>>>>>> PART 2: Exact Arrangement, SoS CDT & Halo Triangulator <<<<<<<<<<<<<<<<<<<<
+// >>>>>>>>>>>>>>>>>>>> PART 2: Exact Arrangement & Local CDT <<<<<<<<<<<<<<<<<<<<
 
 // ============================================================================
 // Dravcut v3 — Part 2: Exact Dirty-Zone Triangle-Triangle Co-Refinement,
@@ -1296,46 +1297,101 @@ struct LocalCDT {
         }
     }
 
-    // Ear-clip a simple CCW 2D polygon using exact orient2d_homog
-    void triangulate_cavity(std::vector<uint32_t> poly) {
+    // Exact 1D comparison of point `w` strictly between `u` and `v` on line (u, v)
+    static inline double ax_val(const Vec3d& p, int ax) { return ax == 0 ? p.x : (ax == 1 ? p.y : p.z); }
+    inline bool is_strictly_between_2d(uint32_t u, uint32_t v, uint32_t w) const {
+        if (w == u || w == v) return false;
+        if (orient(u, v, w) != 0) return false;
+        const ExactVert& pu = pool.verts[global_ids[u]];
+        const ExactVert& pv = pool.verts[global_ids[v]];
+        const ExactVert& pw = pool.verts[global_ids[w]];
+        double du = std::abs(ax_val(pv.approx, u_axis) - ax_val(pu.approx, u_axis));
+        double dv = std::abs(ax_val(pv.approx, v_axis) - ax_val(pu.approx, v_axis));
+        int ax = (du >= dv) ? u_axis : v_axis;
+        double a = ax_val(pu.approx, ax), b = ax_val(pv.approx, ax), c = ax_val(pw.approx, ax);
+        return (a < b) ? (c > a && c < b) : (c < a && c > b);
+    }
+
+    // Ear-clip a simple CCW 2D polygon into `out_tris` using exact orient2d_homog
+    bool triangulate_cavity_into(std::vector<uint32_t> poly, std::vector<Tri>& out_tris) const {
+        const size_t target_tris = (poly.size() >= 3) ? (poly.size() - 2) : 0;
+        size_t added = 0;
         while (poly.size() > 3) {
             size_t n = poly.size();
             bool clipped = false;
-            for (size_t i = 0; i < n; ++i) {
-                uint32_t prev = poly[(i + n - 1) % n];
-                uint32_t curr = poly[i];
-                uint32_t next = poly[(i + 1) % n];
-                if (orient(prev, curr, next) <= 0) continue; // reflex or collinear
+            // Pass 1: strict empty ear (no other vertex inside or on boundary of ear)
+            // Pass 2: allow non-adjacent collinear boundary vertices (no other vertex strictly inside)
+            for (int pass = 0; pass < 2 && !clipped; ++pass) {
+                for (size_t i = 0; i < n; ++i) {
+                    uint32_t prev = poly[(i + n - 1) % n];
+                    uint32_t curr = poly[i];
+                    uint32_t next = poly[(i + 1) % n];
+                    if (orient(prev, curr, next) <= 0) continue;
 
-                // Check no other vertex lies inside or on boundary of (prev, curr, next)
-                bool empty = true;
-                for (size_t k = 0; k < n; ++k) {
-                    uint32_t v = poly[k];
-                    if (v == prev || v == curr || v == next) continue;
-                    if (orient(prev, curr, v) >= 0 &&
-                        orient(curr, next, v) >= 0 &&
-                        orient(next, prev, v) >= 0) {
-                        empty = false;
+                    bool empty = true;
+                    for (size_t k = 0; k < n; ++k) {
+                        uint32_t v = poly[k];
+                        if (v == prev || v == curr || v == next) continue;
+                        int o0 = orient(prev, curr, v);
+                        int o1 = orient(curr, next, v);
+                        int o2 = orient(next, prev, v);
+                        if (pass == 0) {
+                            if (o0 >= 0 && o1 >= 0 && o2 >= 0) { empty = false; break; }
+                        } else {
+                            if (o0 > 0 && o1 > 0 && o2 > 0) { empty = false; break; }
+                        }
+                    }
+                    if (empty) {
+                        out_tris.push_back({{prev, curr, next}, true});
+                        added++;
+                        poly.erase(poly.begin() + static_cast<std::ptrdiff_t>(i));
+                        clipped = true;
                         break;
                     }
                 }
-                if (empty) {
-                    tris.push_back({{prev, curr, next}, true});
-                    poly.erase(poly.begin() + static_cast<std::ptrdiff_t>(i));
-                    clipped = true;
-                    break;
-                }
             }
-            if (!clipped) break;
+            if (!clipped) return false;
         }
         if (poly.size() == 3 && orient(poly[0], poly[1], poly[2]) > 0) {
-            tris.push_back({{poly[0], poly[1], poly[2]}, true});
+            out_tris.push_back({{poly[0], poly[1], poly[2]}, true});
+            added++;
         }
+        return (added == target_tris);
     }
 
-    // Recover constrained sub-segment (u, v) via cavity removal + exact ear-clipping
-    void recover_constraint(uint32_t u, uint32_t v) {
-        if (u == v) return;
+    // Recover constrained sub-segment (u, v) via collinear splitting + atomic cavity ear-clipping
+    void recover_constraint(uint32_t u, uint32_t v, int depth = 0) {
+        if (u == v || depth > 64) return;
+
+        // Step 0: Check if any existing vertex lies strictly on open segment (u, v).
+        // Splitting at collinear vertices guarantees a simple degree-2 cavity loop!
+        std::vector<uint32_t> col_verts;
+        for (uint32_t w = 0; w < static_cast<uint32_t>(global_ids.size()); ++w) {
+            if (is_strictly_between_2d(u, v, w)) col_verts.push_back(w);
+        }
+        if (!col_verts.empty()) {
+            const ExactVert& pu = pool.verts[global_ids[u]];
+            const ExactVert& pv = pool.verts[global_ids[v]];
+            double du = ax_val(pv.approx, u_axis) - ax_val(pu.approx, u_axis);
+            double dv = ax_val(pv.approx, v_axis) - ax_val(pu.approx, v_axis);
+            std::sort(col_verts.begin(), col_verts.end(), [&](uint32_t a, uint32_t b) {
+                const ExactVert& pa = pool.verts[global_ids[a]];
+                const ExactVert& pb = pool.verts[global_ids[b]];
+                double ta = (ax_val(pa.approx, u_axis) - ax_val(pu.approx, u_axis)) * du +
+                            (ax_val(pa.approx, v_axis) - ax_val(pu.approx, v_axis)) * dv;
+                double tb = (ax_val(pb.approx, u_axis) - ax_val(pu.approx, u_axis)) * du +
+                            (ax_val(pb.approx, v_axis) - ax_val(pu.approx, v_axis)) * dv;
+                return ta < tb;
+            });
+            uint32_t prev = u;
+            for (uint32_t w : col_verts) {
+                recover_constraint(prev, w, depth + 1);
+                prev = w;
+            }
+            recover_constraint(prev, v, depth + 1);
+            return;
+        }
+
         mark_constrained(u, v);
 
         // Check if edge (u, v) already exists
@@ -1347,7 +1403,7 @@ struct LocalCDT {
             }
         }
 
-        // Collect all triangles strictly crossed by open segment (u, v)
+        // Collect all triangles strictly crossed by open segment (u, v) WITHOUT killing them yet!
         std::vector<size_t> crossed;
         for (size_t i = 0; i < tris.size(); ++i) {
             if (!tris[i].alive) continue;
@@ -1373,44 +1429,60 @@ struct LocalCDT {
         // Extract directed boundary edges of the union of crossed triangles
         std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> bnd;
         for (size_t idx : crossed) {
-            tris[idx].alive = false;
             for (int k = 0; k < 3; ++k) {
                 uint32_t a = tris[idx].v[k], b = tris[idx].v[(k + 1) % 3];
                 uint64_t ek = edge_key(a, b);
                 auto it = bnd.find(ek);
                 if (it == bnd.end()) bnd[ek] = {a, b};
-                else bnd.erase(it); // internal shared edge cancels out
+                else bnd.erase(it);
             }
         }
 
-        // Build adjacency map for the CCW boundary loop of the cavity
+        // Verify simple closed degree-1 out-map
         std::unordered_map<uint32_t, uint32_t> next_v;
         for (const auto& kv : bnd) {
+            if (next_v.find(kv.second.first) != next_v.end()) return; // non-simple pinch -> abort safely!
             next_v[kv.second.first] = kv.second.second;
         }
         if (next_v.find(u) == next_v.end() || next_v.find(v) == next_v.end()) return;
 
-        // Walk CCW from u -> v (lower/right cavity) and v -> u (upper/left cavity)
+        // Walk CCW from u -> v (lower cavity) and v -> u (upper cavity)
         std::vector<uint32_t> lower_poly, upper_poly;
         uint32_t cur = u;
         for (size_t guard = 0; guard <= next_v.size() + 2; ++guard) {
             lower_poly.push_back(cur);
             if (cur == v) break;
             auto it = next_v.find(cur);
-            if (it == next_v.end()) break;
+            if (it == next_v.end()) return;
             cur = it->second;
         }
+        if (lower_poly.empty() || lower_poly.back() != v) return;
+
         cur = v;
         for (size_t guard = 0; guard <= next_v.size() + 2; ++guard) {
             upper_poly.push_back(cur);
             if (cur == u) break;
             auto it = next_v.find(cur);
-            if (it == next_v.end()) break;
+            if (it == next_v.end()) return;
             cur = it->second;
         }
+        if (upper_poly.empty() || upper_poly.back() != u) return;
+        if (lower_poly.size() + upper_poly.size() != bnd.size() + 2) return;
 
-        if (lower_poly.size() >= 3) triangulate_cavity(std::move(lower_poly));
-        if (upper_poly.size() >= 3) triangulate_cavity(std::move(upper_poly));
+        // Triangulate into temporary buffer and verify exact Euler invariant before committing!
+        std::vector<Tri> new_tris;
+        new_tris.reserve(crossed.size());
+        if (lower_poly.size() >= 3) {
+            if (!triangulate_cavity_into(std::move(lower_poly), new_tris)) return;
+        }
+        if (upper_poly.size() >= 3) {
+            if (!triangulate_cavity_into(std::move(upper_poly), new_tris)) return;
+        }
+        if (new_tris.size() != crossed.size()) return; // Atomic safety: never leave a hole!
+
+        // Commit atomically!
+        for (size_t idx : crossed) tris[idx].alive = false;
+        for (const auto& nt : new_tris) tris.push_back(nt);
     }
 
     // Lawson edge-flipping with Canonical Lexicographic SoS cocircular tie-breaker
@@ -2256,7 +2328,7 @@ static inline TriMesh boolean_binary_4case(
 
 } // namespace dc3
 
-// >>>>>>>>>>>>>>>>>>>> PART 3: Flat BVH, Stokes GWN, Self-Repair & Single-Pass N-ary Engine <<<<<<<<<<<<<<<<<<<<
+// >>>>>>>>>>>>>>>>>>>> PART 3: Stokes GWN, Localized Fast Path & N-ary <<<<<<<<<<<<<<<<<<<<
 
 // ============================================================================
 // Dravcut v3 — Part 3: Flat AABB-BVH, Stokes' Theorem O(|B|) Boundary-Cone GWN,
@@ -2428,6 +2500,53 @@ struct FlatBVH {
 //    - Closed mesh (|B| = 0): pure O(log N) BVH ray crossing!
 //    - Open/dirty mesh (|B| > 0): O(log N + |B|) — ~100x faster than O(N) solid angle!
 // ----------------------------------------------------------------------------
+enum class PatchRel : uint8_t {
+    Outside      = 0,
+    Inside       = 1,
+    CoplanarSame = 2,
+    CoplanarOpp  = 3
+};
+
+// Exact geometric test: does point c with unit normal n lie on coplanar triangle (v0,v1,v2)?
+// Returns: 0 = not coplanar/outside tri, +1 = coplanar same orientation, -1 = coplanar opposite.
+static inline int check_point_on_coplanar_tri(
+    const Vec3d& c, const Vec3d& n,
+    const Vec3d& v0, const Vec3d& v1, const Vec3d& v2)
+{
+    double e1x = v1.x - v0.x, e1y = v1.y - v0.y, e1z = v1.z - v0.z;
+    double e2x = v2.x - v0.x, e2y = v2.y - v0.y, e2z = v2.z - v0.z;
+    double ntx = e1y * e2z - e1z * e2y;
+    double nty = e1z * e2x - e1x * e2z;
+    double ntz = e1x * e2y - e1y * e2x;
+    double nt_len = std::sqrt(ntx * ntx + nty * nty + ntz * ntz);
+    if (nt_len <= 1e-18) return 0;
+    ntx /= nt_len; nty /= nt_len; ntz /= nt_len;
+
+    double ndot = n.x * ntx + n.y * nty + n.z * ntz;
+    if (std::abs(ndot) < 1.0 - 1e-6) return 0; // Not parallel!
+
+    // Signed distance from c to plane of (v0,v1,v2) in grid units (1 quantum = 1.0)
+    double dx = c.x - v0.x, dy = c.y - v0.y, dz = c.z - v0.z;
+    double pdist = std::abs(dx * ntx + dy * nty + dz * ntz);
+    if (pdist > 1e-3) return 0; // Not on the same plane!
+
+    // Project (c - v0) onto triangle (e1, e2) using barycentric coordinates
+    double d00 = e1x * e1x + e1y * e1y + e1z * e1z;
+    double d01 = e1x * e2x + e1y * e2y + e1z * e2z;
+    double d11 = e2x * e2x + e2y * e2y + e2z * e2z;
+    double d20 = dx * e1x + dy * e1y + dz * e1z;
+    double d21 = dx * e2x + dy * e2y + dz * e2z;
+    double denom = d00 * d11 - d01 * d01;
+    if (std::abs(denom) <= 1e-18) return 0;
+    double inv_den = 1.0 / denom;
+    double u = (d11 * d20 - d01 * d21) * inv_den;
+    double v = (d00 * d21 - d01 * d20) * inv_den;
+    if (u >= -1e-6 && v >= -1e-6 && u + v <= 1.0 + 1e-6) {
+        return (ndot > 0.0) ? 1 : -1;
+    }
+    return 0;
+}
+
 struct StokesGWN {
     struct BoundaryEdge {
         Vec3d u, v;
@@ -2593,6 +2712,42 @@ struct StokesGWN {
     inline bool is_inside(const Vec3d& q) const {
         return std::abs(evaluate(q)) > 0.5;
     }
+
+    // Exact BVH-accelerated coplanar + inside/outside classifier for patch (e0,e1,e2).
+    // Detects unmatched coplanar overlaps (even with different diagonals!) in O(log N)
+    // WITHOUT normal-offset probing that could cross nearby non-coplanar seams!
+    inline PatchRel classify_patch(const Vec3d& e0, const Vec3d& e1, const Vec3d& e2) const {
+        Vec3d c = {
+            (e0.x + e1.x + e2.x) / 3.0,
+            (e0.y + e1.y + e2.y) / 3.0,
+            (e0.z + e1.z + e2.z) / 3.0
+        };
+        if (!mesh || mesh->tris.empty()) return PatchRel::Outside;
+
+        double ax = e1.x - e0.x, ay = e1.y - e0.y, az = e1.z - e0.z;
+        double bx = e2.x - e0.x, by = e2.y - e0.y, bz = e2.z - e0.z;
+        double nx = ay * bz - az * by;
+        double ny = az * bx - ax * bz;
+        double nz = ax * by - ay * bx;
+        double nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (nl > 1e-18) {
+            Vec3d n = { nx / nl, ny / nl, nz / nl };
+            AABB3d qbox;
+            qbox.mn = { c.x - 1e-2, c.y - 1e-2, c.z - 1e-2 };
+            qbox.mx = { c.x + 1e-2, c.y + 1e-2, c.z + 1e-2 };
+            int cop_dir = 0;
+            bvh.query_aabb(qbox, [&](uint32_t t) {
+                if (cop_dir != 0) return;
+                const Vec3d& v0 = mesh->verts[mesh->tris[3*t]];
+                const Vec3d& v1 = mesh->verts[mesh->tris[3*t + 1]];
+                const Vec3d& v2 = mesh->verts[mesh->tris[3*t + 2]];
+                cop_dir = check_point_on_coplanar_tri(c, n, v0, v1, v2);
+            });
+            if (cop_dir > 0) return PatchRel::CoplanarSame;
+            if (cop_dir < 0) return PatchRel::CoplanarOpp;
+        }
+        return is_inside(c) ? PatchRel::Inside : PatchRel::Outside;
+    }
 };
 
 // ----------------------------------------------------------------------------
@@ -2630,13 +2785,129 @@ static inline ArrangementResult corefine_meshes_bvh(
             qverts[i] = grid.quantize(m.verts[i]);
             gvids[i]  = res.pool.intern_vec3i(qverts[i]);
         }
+        // Exact topological elimination of quantized collinear caps:
+        // When a mesh from a prior boolean is re-quantized onto a coarser grid,
+        // a sliver triangle (u, v, w) can become collinear with w on segment uv.
+        // Dropping it directly creates a 3-edge T-junction hole; instead, we flip
+        // the longest edge (u, v) against its manifold neighbor (v, u, d) into
+        // (u, d, w) + (d, v, w), preserving 100% identical boundary edges!
+        struct WorkTri {
+            uint32_t g[3];
+            Vec3i    q[3];
+            uint32_t local_idx;
+            ProvenanceID prov;
+            bool alive = true;
+        };
+        std::vector<WorkTri> work;
+        work.reserve(nt);
         for (size_t t = 0; t < nt; ++t) {
             uint32_t i0 = m.tris[3*t], i1 = m.tris[3*t + 1], i2 = m.tris[3*t + 2];
+            uint32_t g0 = gvids[i0], g1 = gvids[i1], g2 = gvids[i2];
+            // Zero-length collapsed triangles (g0==g1 etc.) have cancelling opposite edges
+            if (g0 == g1 || g1 == g2 || g2 == g0) continue;
+            WorkTri wt;
+            wt.g[0] = g0; wt.g[1] = g1; wt.g[2] = g2;
+            wt.q[0] = qverts[i0]; wt.q[1] = qverts[i1]; wt.q[2] = qverts[i2];
+            wt.local_idx = static_cast<uint32_t>(t);
+            wt.prov = (t < m.prov.size()) ? m.prov[t] : ProvenanceID::make(mid, static_cast<uint32_t>(t));
+            work.push_back(wt);
+        }
+
+        auto edge_key64 = [](uint32_t a, uint32_t b) -> uint64_t {
+            return (static_cast<uint64_t>(a) << 32) | static_cast<uint64_t>(b);
+        };
+        auto sq_dist_i = [](const Vec3i& a, const Vec3i& b) -> double {
+            double dx = static_cast<double>(a.x) - static_cast<double>(b.x);
+            double dy = static_cast<double>(a.y) - static_cast<double>(b.y);
+            double dz = static_cast<double>(a.z) - static_cast<double>(b.z);
+            return dx*dx + dy*dy + dz*dz;
+        };
+
+        for (int pass = 0; pass < 6; ++pass) {
+            bool any_degen = false;
+            for (const auto& wt : work) {
+                if (wt.alive && ExactPlane::from_triangle(wt.q[0], wt.q[1], wt.q[2]).degenerate) {
+                    any_degen = true;
+                    break;
+                }
+            }
+            if (!any_degen) break;
+
+            // Build directed half-edge -> triangle index map (first unique owner)
+            std::unordered_map<uint64_t, uint32_t> he_map;
+            he_map.reserve(work.size() * 3);
+            for (uint32_t ti = 0; ti < work.size(); ++ti) {
+                if (!work[ti].alive) continue;
+                for (int e = 0; e < 3; ++e) {
+                    uint64_t k = edge_key64(work[ti].g[e], work[ti].g[(e + 1) % 3]);
+                    auto it = he_map.find(k);
+                    if (it == he_map.end()) he_map[k] = ti;
+                    else it->second = UINT32_MAX; // non-manifold directed edge
+                }
+            }
+
+            bool flipped_any = false;
+            for (uint32_t ti = 0; ti < work.size(); ++ti) {
+                if (!work[ti].alive) continue;
+                if (!ExactPlane::from_triangle(work[ti].q[0], work[ti].q[1], work[ti].q[2]).degenerate) continue;
+
+                // Find longest edge (k -> k1), opposite vertex opp
+                double d01 = sq_dist_i(work[ti].q[0], work[ti].q[1]);
+                double d12 = sq_dist_i(work[ti].q[1], work[ti].q[2]);
+                double d20 = sq_dist_i(work[ti].q[2], work[ti].q[0]);
+                int k = (d01 >= d12 && d01 >= d20) ? 0 : ((d12 >= d20) ? 1 : 2);
+                int k1 = (k + 1) % 3, opp = (k + 2) % 3;
+                uint32_t u = work[ti].g[k], v = work[ti].g[k1], w = work[ti].g[opp];
+                Vec3i qu = work[ti].q[k], qv = work[ti].q[k1], qw = work[ti].q[opp];
+
+                auto hit = he_map.find(edge_key64(v, u));
+                if (hit == he_map.end() || hit->second == UINT32_MAX || hit->second == ti) continue;
+                uint32_t nb = hit->second;
+                if (!work[nb].alive) continue;
+
+                // Find opposite vertex d in nb (which has directed edge v -> u)
+                int nb_d_idx = -1;
+                for (int e = 0; e < 3; ++e) {
+                    if (work[nb].g[e] == v && work[nb].g[(e + 1) % 3] == u) {
+                        nb_d_idx = (e + 2) % 3;
+                        break;
+                    }
+                }
+                if (nb_d_idx < 0) continue;
+                uint32_t d = work[nb].g[nb_d_idx];
+                Vec3i qd = work[nb].q[nb_d_idx];
+                if (d == w || d == u || d == v) {
+                    // Folded cap-on-cap: both cancel cleanly!
+                    work[ti].alive = false;
+                    work[nb].alive = false;
+                    flipped_any = true;
+                    continue;
+                }
+
+                // Flip (u,v,w) + (v,u,d) -> (u,d,w) + (d,v,w)
+                ProvenanceID nb_prov = work[nb].prov;
+                work[ti].g[0] = u; work[ti].g[1] = d; work[ti].g[2] = w;
+                work[ti].q[0] = qu; work[ti].q[1] = qd; work[ti].q[2] = qw;
+                work[ti].prov = nb_prov;
+
+                work[nb].g[0] = d; work[nb].g[1] = v; work[nb].g[2] = w;
+                work[nb].q[0] = qd; work[nb].q[1] = qv; work[nb].q[2] = qw;
+
+                // Invalidate modified half-edges in he_map for this pass
+                he_map[edge_key64(v, u)] = UINT32_MAX;
+                he_map[edge_key64(u, v)] = UINT32_MAX;
+                flipped_any = true;
+            }
+            if (!flipped_any) break;
+        }
+
+        for (const auto& wt : work) {
+            if (!wt.alive) continue;
             InputTri it;
             it.mesh_id = mid;
-            it.local_tri_idx = static_cast<uint32_t>(t);
-            it.qv[0] = qverts[i0]; it.qv[1] = qverts[i1]; it.qv[2] = qverts[i2];
-            it.gvid[0] = gvids[i0]; it.gvid[1] = gvids[i1]; it.gvid[2] = gvids[i2];
+            it.local_tri_idx = wt.local_idx;
+            it.qv[0] = wt.q[0]; it.qv[1] = wt.q[1]; it.qv[2] = wt.q[2];
+            it.gvid[0] = wt.g[0]; it.gvid[1] = wt.g[1]; it.gvid[2] = wt.g[2];
             it.plane = ExactPlane::from_triangle(it.qv[0], it.qv[1], it.qv[2]);
             if (it.plane.degenerate) continue;
             for (int k = 0; k < 3; ++k) {
@@ -2645,7 +2916,7 @@ static inline ArrangementResult corefine_meshes_bvh(
                                static_cast<double>(it.qv[k].z)});
             }
             it.box.inflate(0.5);
-            it.prov = (t < m.prov.size()) ? m.prov[t] : ProvenanceID::make(mid, static_cast<uint32_t>(t));
+            it.prov = wt.prov;
             all_tris.push_back(it);
         }
     }
@@ -3353,27 +3624,35 @@ static inline LocalizedResult boolean_localized_fast(
             const ExactVert& e0 = arr.pool.verts[p.v[0]];
             const ExactVert& e1 = arr.pool.verts[p.v[1]];
             const ExactVert& e2 = arr.pool.verts[p.v[2]];
-            Vec3d c = {
-                (e0.approx.x + e1.approx.x + e2.approx.x) / 3.0,
-                (e0.approx.y + e1.approx.y + e2.approx.y) / 3.0,
-                (e0.approx.z + e1.approx.z + e2.approx.z) / 3.0
-            };
 
             bool keep = false, flip = false;
             if (A_is_solid && B_is_solid) {
                 if (p.mesh_id == 0) {
-                    bool inB = gwnB.is_inside(c);
-                    keep = (op == BoolOp::Intersection) ? inB : !inB;
+                    PatchRel rel = gwnB.classify_patch(e0.approx, e1.approx, e2.approx);
+                    if (rel == PatchRel::Outside) {
+                        keep = (op != BoolOp::Intersection);
+                    } else if (rel == PatchRel::Inside) {
+                        keep = (op == BoolOp::Intersection);
+                    } else if (rel == PatchRel::CoplanarSame) {
+                        keep = (op != BoolOp::Difference);
+                    } else { // CoplanarOpp
+                        keep = (op == BoolOp::Difference);
+                    }
                 } else {
-                    bool inA = gwnA.is_inside(c);
-                    if (op == BoolOp::Union) keep = !inA;
-                    else if (op == BoolOp::Difference) { keep = inA; flip = true; }
-                    else keep = inA;
+                    PatchRel rel = gwnA.classify_patch(e0.approx, e1.approx, e2.approx);
+                    if (rel == PatchRel::Outside) {
+                        keep = (op == BoolOp::Union);
+                    } else if (rel == PatchRel::Inside) {
+                        if (op == BoolOp::Difference) { keep = true; flip = true; }
+                        else if (op == BoolOp::Intersection) { keep = true; }
+                    } // CoplanarSame / CoplanarOpp: handled exclusively by mesh 0!
                 }
             } else if (!A_is_solid && B_is_solid) {
                 if (p.mesh_id == 0) {
-                    bool inB = gwnB.is_inside(c);
-                    keep = (op == BoolOp::Intersection) ? inB : !inB;
+                    PatchRel rel = gwnB.classify_patch(e0.approx, e1.approx, e2.approx);
+                    if (rel == PatchRel::Outside) keep = (op != BoolOp::Intersection);
+                    else if (rel == PatchRel::Inside) keep = (op == BoolOp::Intersection);
+                    else keep = (op != BoolOp::Difference);
                 } else {
                     keep = (op == BoolOp::Union);
                 }
@@ -3381,8 +3660,10 @@ static inline LocalizedResult boolean_localized_fast(
                 if (p.mesh_id == 0) {
                     keep = (op != BoolOp::Intersection);
                 } else {
-                    bool inA = gwnA.is_inside(c);
-                    keep = (op == BoolOp::Intersection) ? inA : (op == BoolOp::Union ? !inA : false);
+                    PatchRel rel = gwnA.classify_patch(e0.approx, e1.approx, e2.approx);
+                    if (rel == PatchRel::Outside) keep = (op == BoolOp::Union);
+                    else if (rel == PatchRel::Inside) keep = (op == BoolOp::Intersection);
+                    else keep = false;
                 }
             } else {
                 keep = (op == BoolOp::Union) || (op == BoolOp::Difference && p.mesh_id == 0);
@@ -3592,6 +3873,29 @@ static inline LocalizedResult boolean_localized_fast(
         return std::abs(sum) > 0;
     };
 
+    TriMesh gLocalA = make_grid_mesh(localA);
+    auto classify_patch_A_zcol = [&](const Vec3d& e0, const Vec3d& e1, const Vec3d& e2) -> PatchRel {
+        if (!A_is_solid) return PatchRel::Outside;
+        Vec3d c = { (e0.x + e1.x + e2.x) / 3.0, (e0.y + e1.y + e2.y) / 3.0, (e0.z + e1.z + e2.z) / 3.0 };
+        double ax = e1.x - e0.x, ay = e1.y - e0.y, az = e1.z - e0.z;
+        double bx = e2.x - e0.x, by = e2.y - e0.y, bz = e2.z - e0.z;
+        double nx = ay * bz - az * by, ny = az * bx - ax * bz, nz = ax * by - ay * bx;
+        double nl = std::sqrt(nx * nx + ny * ny + nz * nz);
+        if (nl > 1e-18) {
+            Vec3d n = { nx / nl, ny / nl, nz / nl };
+            size_t nt = gLocalA.tris.size() / 3;
+            for (size_t t = 0; t < nt; ++t) {
+                const Vec3d& v0 = gLocalA.verts[gLocalA.tris[3*t]];
+                const Vec3d& v1 = gLocalA.verts[gLocalA.tris[3*t + 1]];
+                const Vec3d& v2 = gLocalA.verts[gLocalA.tris[3*t + 2]];
+                int cd = check_point_on_coplanar_tri(c, n, v0, v1, v2);
+                if (cd > 0) return PatchRel::CoplanarSame;
+                if (cd < 0) return PatchRel::CoplanarOpp;
+            }
+        }
+        return is_inside_A_zcol(c) ? PatchRel::Inside : PatchRel::Outside;
+    };
+
     // Output assembly: start with far_A triangles (if Union or Difference)
     bool keep_far_A = (op == BoolOp::Union || op == BoolOp::Difference);
     std::vector<uint32_t> origA_to_out(A.verts.size(), UINT32_MAX);
@@ -3659,33 +3963,43 @@ static inline LocalizedResult boolean_localized_fast(
             const ExactVert& e0 = arr.pool.verts[p.v[0]];
             const ExactVert& e1 = arr.pool.verts[p.v[1]];
             const ExactVert& e2 = arr.pool.verts[p.v[2]];
-            Vec3d c = {
-                (e0.approx.x + e1.approx.x + e2.approx.x) / 3.0,
-                (e0.approx.y + e1.approx.y + e2.approx.y) / 3.0,
-                (e0.approx.z + e1.approx.z + e2.approx.z) / 3.0
-            };
             if (A_is_solid && B_is_solid) {
                 if (p.mesh_id == 0) {
-                    bool inB = gwnB.is_inside(c);
-                    keep = (op == BoolOp::Intersection) ? inB : !inB;
+                    PatchRel rel = gwnB.classify_patch(e0.approx, e1.approx, e2.approx);
+                    if (rel == PatchRel::Outside) {
+                        keep = (op != BoolOp::Intersection);
+                    } else if (rel == PatchRel::Inside) {
+                        keep = (op == BoolOp::Intersection);
+                    } else if (rel == PatchRel::CoplanarSame) {
+                        keep = (op != BoolOp::Difference);
+                    } else { // CoplanarOpp
+                        keep = (op == BoolOp::Difference);
+                    }
                 } else {
-                    bool inA = is_inside_A_zcol(c);
-                    if (op == BoolOp::Union) keep = !inA;
-                    else if (op == BoolOp::Difference) { keep = inA; flip = true; }
-                    else keep = inA;
+                    PatchRel rel = classify_patch_A_zcol(e0.approx, e1.approx, e2.approx);
+                    if (rel == PatchRel::Outside) {
+                        keep = (op == BoolOp::Union);
+                    } else if (rel == PatchRel::Inside) {
+                        if (op == BoolOp::Difference) { keep = true; flip = true; }
+                        else if (op == BoolOp::Intersection) { keep = true; }
+                    } // CoplanarSame / CoplanarOpp: handled exclusively by mesh 0!
                 }
             } else if (!A_is_solid && B_is_solid) {
                 if (p.mesh_id == 0) {
-                    bool inB = gwnB.is_inside(c);
-                    keep = (op == BoolOp::Intersection) ? inB : !inB;
+                    PatchRel rel = gwnB.classify_patch(e0.approx, e1.approx, e2.approx);
+                    if (rel == PatchRel::Outside) keep = (op != BoolOp::Intersection);
+                    else if (rel == PatchRel::Inside) keep = (op == BoolOp::Intersection);
+                    else keep = (op != BoolOp::Difference);
                 } else {
                     keep = (op == BoolOp::Union);
                 }
             } else if (A_is_solid && !B_is_solid) {
                 if (p.mesh_id == 0) keep = (op != BoolOp::Intersection);
                 else {
-                    bool inA = is_inside_A_zcol(c);
-                    keep = (op == BoolOp::Intersection) ? inA : (op == BoolOp::Union ? !inA : false);
+                    PatchRel rel = classify_patch_A_zcol(e0.approx, e1.approx, e2.approx);
+                    if (rel == PatchRel::Outside) keep = (op == BoolOp::Union);
+                    else if (rel == PatchRel::Inside) keep = (op == BoolOp::Intersection);
+                    else keep = false;
                 }
             }
         }
@@ -3775,22 +4089,6 @@ static inline TriMesh boolean_nary_single_pass(
         gwns[m].build(gmeshes[m]);
     }
 
-    auto inside_any_solid_target = [&](const Vec3d& c, uint32_t skip_mid) -> bool {
-        for (uint32_t i = 0; i < K; ++i) {
-            if (i == skip_mid || !is_solid[i]) continue;
-            if (gwns[i].is_inside(c)) return true;
-        }
-        return false;
-    };
-    auto inside_any_solid_cutter = [&](const Vec3d& c, uint32_t skip_mid) -> bool {
-        for (uint32_t j = 0; j < M; ++j) {
-            uint32_t mid = K + j;
-            if (mid == skip_mid || !is_solid[mid]) continue;
-            if (gwns[mid].is_inside(c)) return true;
-        }
-        return false;
-    };
-
     // Deduplicate coplanar overlapping patches across targets/cutters
     struct CopEntry {
         bool has_target = false, has_cutter = false;
@@ -3838,40 +4136,89 @@ static inline TriMesh boolean_nary_single_pass(
         const ExactVert& e0 = arr.pool.verts[p.v[0]];
         const ExactVert& e1 = arr.pool.verts[p.v[1]];
         const ExactVert& e2 = arr.pool.verts[p.v[2]];
-        Vec3d c = {
-            (e0.approx.x + e1.approx.x + e2.approx.x) / 3.0,
-            (e0.approx.y + e1.approx.y + e2.approx.y) / 3.0,
-            (e0.approx.z + e1.approx.z + e2.approx.z) / 3.0
-        };
 
         bool is_target = (p.mesh_id < K);
         bool keep = false, flip = false;
 
+        // Exact BVH coplanar + inside/outside relation against solid targets & solid cutters
+        auto eval_group = [&](uint32_t begin_m, uint32_t end_m) -> PatchRel {
+            bool any_in = false, any_same = false, any_opp = false;
+            for (uint32_t m = begin_m; m < end_m; ++m) {
+                if (m == p.mesh_id || !is_solid[m]) continue;
+                PatchRel r = gwns[m].classify_patch(e0.approx, e1.approx, e2.approx);
+                if (r == PatchRel::Inside) { any_in = true; break; }
+                if (r == PatchRel::CoplanarSame) any_same = true;
+                if (r == PatchRel::CoplanarOpp)  any_opp  = true;
+            }
+            if (any_in) return PatchRel::Inside;
+            if (any_same && any_opp) return PatchRel::Inside; // Sandwiched between two touching solids
+            if (any_same) return PatchRel::CoplanarSame;
+            if (any_opp)  return PatchRel::CoplanarOpp;
+            return PatchRel::Outside;
+        };
+
+        PatchRel rel_targets = eval_group(0, K);
+        PatchRel rel_cutters = eval_group(K, K + M);
+
+        // Tie-break same-group coplanar faces by lower mesh_id
+        bool occluded_same_group = false;
         if (is_target) {
-            bool inC = inside_any_solid_cutter(c, p.mesh_id);
-            bool inOtherT = inside_any_solid_target(c, p.mesh_id);
-            if (op == BoolOp::Union)             keep = !inC && !inOtherT;
-            else if (op == BoolOp::Difference)   keep = !inC && !inOtherT;
-            else if (op == BoolOp::Intersection) keep = inC && !inOtherT;
+            if (rel_targets == PatchRel::Inside || rel_targets == PatchRel::CoplanarOpp) {
+                occluded_same_group = true;
+            } else if (rel_targets == PatchRel::CoplanarSame) {
+                for (uint32_t i = 0; i < p.mesh_id; ++i) {
+                    if (!is_solid[i]) continue;
+                    PatchRel r = gwns[i].classify_patch(e0.approx, e1.approx, e2.approx);
+                    if (r == PatchRel::CoplanarSame || r == PatchRel::Inside) {
+                        occluded_same_group = true;
+                        break;
+                    }
+                }
+            }
+        } else if (is_solid[p.mesh_id]) {
+            if (rel_cutters == PatchRel::Inside || rel_cutters == PatchRel::CoplanarOpp) {
+                occluded_same_group = true;
+            } else if (rel_cutters == PatchRel::CoplanarSame) {
+                for (uint32_t j = 0; K + j < p.mesh_id; ++j) {
+                    uint32_t mid = K + j;
+                    if (!is_solid[mid]) continue;
+                    PatchRel r = gwns[mid].classify_patch(e0.approx, e1.approx, e2.approx);
+                    if (r == PatchRel::CoplanarSame || r == PatchRel::Inside) {
+                        occluded_same_group = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (is_target) {
+            if (!occluded_same_group) {
+                if (rel_cutters == PatchRel::Outside) {
+                    keep = (op != BoolOp::Intersection);
+                } else if (rel_cutters == PatchRel::Inside) {
+                    keep = (op == BoolOp::Intersection);
+                } else if (rel_cutters == PatchRel::CoplanarSame) {
+                    keep = is_solid[p.mesh_id] ? (op != BoolOp::Difference) : (op != BoolOp::Difference);
+                } else { // CoplanarOpp
+                    keep = is_solid[p.mesh_id] ? (op == BoolOp::Difference) : (op != BoolOp::Difference);
+                }
+            }
         } else {
             // Cutter patch
             if (!is_solid[p.mesh_id]) {
-                // OpenSheet cutter: only keep inside solid target for Intersection, outside for Union
-                bool inT = inside_any_solid_target(c, p.mesh_id);
-                if (op == BoolOp::Intersection) keep = inT;
-                else if (op == BoolOp::Union)   keep = !inT;
-                else                            keep = false;
-            } else {
-                // Solid cutter
+                if (rel_targets == PatchRel::Inside) keep = (op == BoolOp::Intersection);
+                else if (rel_targets == PatchRel::Outside) keep = (op == BoolOp::Union);
+                else keep = false;
+            } else if (!occluded_same_group) {
                 if (!any_solid_target) {
-                    // OpenSheet targets vs Solid cutters: no solid caps on Difference/Intersection!
-                    keep = (op == BoolOp::Union) && !inside_any_solid_cutter(c, p.mesh_id);
+                    keep = (op == BoolOp::Union);
                 } else {
-                    bool inT = inside_any_solid_target(c, p.mesh_id);
-                    bool inOtherC = inside_any_solid_cutter(c, p.mesh_id);
-                    if (op == BoolOp::Union)             keep = !inT && !inOtherC;
-                    else if (op == BoolOp::Difference)   { keep = inT && !inOtherC; flip = true; }
-                    else if (op == BoolOp::Intersection) keep = inT && !inOtherC;
+                    if (rel_targets == PatchRel::Outside) {
+                        keep = (op == BoolOp::Union);
+                    } else if (rel_targets == PatchRel::Inside) {
+                        if (op == BoolOp::Difference) { keep = true; flip = true; }
+                        else if (op == BoolOp::Intersection) { keep = true; }
+                    } // CoplanarSame / CoplanarOpp with target: handled exclusively by target!
                 }
             }
         }
@@ -3914,7 +4261,7 @@ static inline TriMesh boolean_nary_single_pass(
 
 } // namespace dc3
 
-// >>>>>>>>>>>>>>>>>>>> PART 4: Locked SolidStore, UV Preservation, Crease Normals & 1-Core C ABI <<<<<<<<<<<<<<<<<<<<
+// >>>>>>>>>>>>>>>>>>>> PART 4: WASM C ABI, Scene Cache & Audit <<<<<<<<<<<<<<<<<<<<
 
 // ============================================================================
 // Dravcut v3.1 — Part 4: Locked SolidStore, ProvenanceID Barycentric UV
@@ -4442,7 +4789,7 @@ void dravcut_init() {
 
 EMSCRIPTEN_KEEPALIVE
 int dravcut_get_version() {
-    return 310; // Dravcut v3.1.0 (Self-Intersection Repair + >50k OpenSheet + Pinch Manifold + UV Preservation)
+    return 311; // Dravcut v3.1.1 (Atomic Collinear-Safe LocalCDT + Two-Sided Coplanar Classifier + UV Preservation)
 }
 
 EMSCRIPTEN_KEEPALIVE
