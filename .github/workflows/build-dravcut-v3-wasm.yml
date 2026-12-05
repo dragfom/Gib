@@ -22,11 +22,11 @@ jobs:
           version: latest
 
       - name: Verify Emscripten toolchain
-        run: emcc --version
+        run: em++ --version
 
       - name: Compile Dravcut v3 C++17 to 1-Core SIMD WebAssembly (3 GB RAM Android tuned)
         run: |
-          emcc dravcut_v3_wasm.cpp \
+          em++ dravcut_v3_wasm.cpp \
             -std=c++17 \
             -O3 \
             -msimd128 \
