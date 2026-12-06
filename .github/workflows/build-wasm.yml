@@ -1,0 +1,46 @@
+name: Build Qorcut v1.0.1 WASM
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Emscripten SDK
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: latest
+
+      - name: Compile qorcut_core.cpp to WASM (O3 + SIMD128)
+        run: |
+          mkdir -p dist
+          em++ -std=c++20 -O3 -msimd128 -fno-exceptions -fno-rtti \
+            qorcut_core.cpp \
+            -s MODULARIZE=1 \
+            -s EXPORT_ES6=1 \
+            -s ENVIRONMENT=web \
+            -s ALLOW_MEMORY_GROWTH=1 \
+            -s INITIAL_MEMORY=16777216 \
+            -s MAXIMUM_MEMORY=134217728 \
+            -s EXPORTED_FUNCTIONS='["_malloc","_free","_qorcut_version","_qorcut_boolean","_qorcut_cut_batch","_qorcut_twist","_qorcut_bend","_qorcut_result_ptr","_qorcut_result_tri_count","_qorcut_result_is_closed"]' \
+            -s EXPORTED_RUNTIME_METHODS='["HEAPF32","HEAP32"]' \
+            -o dist/qorcut_wasm.js
+          ls -lh dist/
+
+      - name: Commit compiled Qorcut WASM to dist/ for jsDelivr CDN
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add dist/qorcut_wasm.js dist/qorcut_wasm.wasm
+          git diff --staged --quiet || git commit -m "Build Qorcut v1.0.1 WASM (O3 + SIMD128)"
+          git push
+          
