@@ -1,0 +1,40 @@
+name: Build MorphDNA v3 WASM
+
+on:
+  push:
+    paths:
+      - 'morphdna_wasm_core.cpp'
+      - '.github/workflows/build_wasm.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Emscripten SDK
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: latest
+
+      - name: Compile C++20 to WebAssembly (SIMD128)
+        run: |
+          em++ -std=c++20 -O3 -msimd128 morphdna_wasm_core.cpp -o morphdna_core.js \
+            -s MODULARIZE=1 -s EXPORT_ES6=1 -s EXPORT_NAME="createMorphDNAWasm" \
+            -s ALLOW_MEMORY_GROWTH=1 -s INITIAL_MEMORY=33554432 \
+            -s EXPORTED_RUNTIME_METHODS='["HEAPU8","HEAPU32","HEAPF32"]' \
+            -fno-exceptions
+          ls -lh morphdna_core.js morphdna_core.wasm
+
+      - name: Auto-Commit WASM Files Back to Repo
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add morphdna_core.js morphdna_core.wasm
+          git diff --staged --quiet || git commit -m "Build: Auto-compiled MorphDNA v3 WASM [skip ci]"
+          git push
